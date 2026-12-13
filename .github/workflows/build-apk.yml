@@ -73,8 +73,8 @@ jobs:
                   applicationId "com.bandit.rainnotifier"
                   minSdk 24
                   targetSdk 34
-                  versionCode 1
-                  versionName "1.0"
+                  versionCode 2
+                  versionName "1.1"
               }
 
               buildTypes {
@@ -107,6 +107,10 @@ jobs:
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.VIBRATE" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
               <application
                   android:allowBackup="true"
@@ -126,9 +130,126 @@ jobs:
                       </intent-filter>
                   </activity>
 
+                  <service
+                      android:name=".RainForegroundService"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
+
               </application>
           </manifest>
           MANIFEST_EOF
+
+          cat << 'SERVICE_EOF' > app/src/main/java/com/bandit/rainnotifier/RainForegroundService.kt
+          package com.bandit.rainnotifier
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.PowerManager
+          import androidx.core.app.NotificationCompat
+
+          class RainForegroundService : Service() {
+
+              companion object {
+                  const val SERVICE_CHANNEL_ID = "bandit_rain_bg_service_channel"
+                  const val SERVICE_NOTIFICATION_ID = 1002
+              }
+
+              private var wakeLock: PowerManager.WakeLock? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  createServiceChannel()
+                  acquireWakeLock()
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val notification = buildServiceNotification()
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      startForeground(
+                          SERVICE_NOTIFICATION_ID,
+                          notification,
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                      )
+                  } else {
+                      startForeground(SERVICE_NOTIFICATION_ID, notification)
+                  }
+                  return START_STICKY
+              }
+
+              private fun createServiceChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val channel = NotificationChannel(
+                          SERVICE_CHANNEL_ID,
+                          "Monitorowanie Raina w tle",
+                          NotificationManager.IMPORTANCE_LOW
+                      ).apply {
+                          description = "Utrzymuje aktywne polaczenie z bandit.camp przy zablokowanym ekranie"
+                          setShowBadge(false)
+                      }
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      nm.createNotificationChannel(channel)
+                  }
+              }
+
+              private fun buildServiceNotification(): Notification {
+                  val openIntent = Intent(this, MainActivity::class.java).apply {
+                      flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                  }
+                  val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  } else {
+                      PendingIntent.FLAG_UPDATE_CURRENT
+                  }
+                  val pendingIntent = PendingIntent.getActivity(this, 1, openIntent, flags)
+
+                  return NotificationCompat.Builder(this, SERVICE_CHANNEL_ID)
+                      .setSmallIcon(android.R.drawable.ic_dialog_info)
+                      .setContentTitle("Bandit Rain Notifier dziala w tle")
+                      .setContentText("Czuwam na Raina — mozesz zablokowac ekran.")
+                      .setOngoing(true)
+                      .setPriority(NotificationCompat.PRIORITY_LOW)
+                      .setContentIntent(pendingIntent)
+                      .build()
+              }
+
+              private fun acquireWakeLock() {
+                  try {
+                      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                      wakeLock = pm.newWakeLock(
+                          PowerManager.PARTIAL_WAKE_LOCK,
+                          "BanditRainNotifier::BackgroundWakeLock"
+                      ).apply {
+                          setReferenceCounted(false)
+                          acquire()
+                      }
+                  } catch (e: Exception) {
+                      e.printStackTrace()
+                  }
+              }
+
+              override fun onDestroy() {
+                  try {
+                      if (wakeLock?.isHeld == true) {
+                          wakeLock?.release()
+                      }
+                  } catch (e: Exception) {
+                      e.printStackTrace()
+                  }
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          SERVICE_EOF
 
           cat << 'KOTLIN_EOF' > app/src/main/java/com/bandit/rainnotifier/MainActivity.kt
           package com.bandit.rainnotifier
@@ -147,13 +268,16 @@ jobs:
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
           import android.media.RingtoneManager
+          import android.net.Uri
           import android.os.Build
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
+          import android.os.PowerManager
           import android.os.VibrationEffect
           import android.os.Vibrator
           import android.os.VibratorManager
+          import android.provider.Settings
           import android.text.InputType
           import android.view.Gravity
           import android.view.View
@@ -216,9 +340,21 @@ jobs:
               private var isSoundEnabled: Boolean = true
               private var isVibrateEnabled: Boolean = true
               private var keepScreenOn: Boolean = true
+              private var backgroundModeEnabled: Boolean = true
               private var cooldownSeconds: Int = 90
               private var keywordsRaw: String = DEFAULT_KEYWORDS
               private var discordWebhookUrl: String = ""
+
+              // Wlasny WebView, ktory nie usypia JavaScriptu po zgaszeniu ekranu
+              inner class BackgroundWebView(context: Context) : WebView(context) {
+                  override fun onWindowVisibilityChanged(visibility: Int) {
+                      if (backgroundModeEnabled && isMonitoringEnabled && visibility != View.VISIBLE) {
+                          super.onWindowVisibilityChanged(View.VISIBLE)
+                      } else {
+                          super.onWindowVisibilityChanged(visibility)
+                      }
+                  }
+              }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -236,6 +372,7 @@ jobs:
                   setupWebView()
                   applyKeepScreenOnFlag()
                   updateTopBarUI()
+                  syncBackgroundService()
 
                   onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
                       override fun handleOnBackPressed() {
@@ -255,6 +392,7 @@ jobs:
                   isSoundEnabled = prefs.getBoolean("sound_enabled", true)
                   isVibrateEnabled = prefs.getBoolean("vibrate_enabled", true)
                   keepScreenOn = prefs.getBoolean("keep_screen_on", true)
+                  backgroundModeEnabled = prefs.getBoolean("background_mode", true)
                   cooldownSeconds = prefs.getInt("cooldown_seconds", 90).coerceIn(10, 3600)
                   keywordsRaw = prefs.getString("keywords", DEFAULT_KEYWORDS) ?: DEFAULT_KEYWORDS
                   discordWebhookUrl = prefs.getString("discord_webhook", "") ?: ""
@@ -267,10 +405,47 @@ jobs:
                       .putBoolean("sound_enabled", isSoundEnabled)
                       .putBoolean("vibrate_enabled", isVibrateEnabled)
                       .putBoolean("keep_screen_on", keepScreenOn)
+                      .putBoolean("background_mode", backgroundModeEnabled)
                       .putInt("cooldown_seconds", cooldownSeconds)
                       .putString("keywords", keywordsRaw)
                       .putString("discord_webhook", discordWebhookUrl)
                       .apply()
+              }
+
+              private fun syncBackgroundService() {
+                  try {
+                      val serviceIntent = Intent(this, RainForegroundService::class.java)
+                      if (isMonitoringEnabled && backgroundModeEnabled) {
+                          ContextCompat.startForegroundService(this, serviceIntent)
+                      } else {
+                          stopService(serviceIntent)
+                      }
+                  } catch (e: Exception) {
+                      e.printStackTrace()
+                  }
+              }
+
+              @SuppressLint("BatteryLife")
+              private fun requestIgnoreBatteryOptimizations() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      try {
+                          val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                          if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                              val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                  data = Uri.parse("package:$packageName")
+                              }
+                              startActivity(intent)
+                          } else {
+                              Toast.makeText(this, "Oszczedzanie baterii jest juz wylaczone!", Toast.LENGTH_SHORT).show()
+                          }
+                      } catch (e: Exception) {
+                          try {
+                              startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                          } catch (_: Exception) {
+                              Toast.makeText(this, "Wylacz oszczedzanie baterii recznie w Ustawieniach telefonu.", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }
               }
 
               private fun applyKeepScreenOnFlag() {
@@ -333,6 +508,7 @@ jobs:
                       isMonitoringEnabled = !isMonitoringEnabled
                       saveSettings()
                       updateTopBarUI()
+                      syncBackgroundService()
                       injectRainDetectorScript()
                   }
 
@@ -363,7 +539,7 @@ jobs:
                       )
                   }
 
-                  webView = WebView(this).apply {
+                  webView = BackgroundWebView(this).apply {
                       layoutParams = LinearLayout.LayoutParams(
                           LinearLayout.LayoutParams.MATCH_PARENT,
                           0,
@@ -449,8 +625,19 @@ jobs:
                   }
 
                   val screenCheck = CheckBox(this).apply {
-                      text = "Nie wygaszaj ekranu (stabilne monitorowanie)"
+                      text = "Nie wygaszaj ekranu (gdy aplikacja otwarta)"
                       isChecked = keepScreenOn
+                  }
+
+                  val bgCheck = CheckBox(this).apply {
+                      text = "Tryb pracy w tle (działa przy zablokowanym ekranie)"
+                      isChecked = backgroundModeEnabled
+                  }
+
+                  val batteryBtn = Button(this).apply {
+                      text = "🔋 Zezwól na pracę bez oszczędzania baterii"
+                      isAllCaps = false
+                      setOnClickListener { requestIgnoreBatteryOptimizations() }
                   }
 
                   val cooldownLabel = TextView(this).apply {
@@ -485,6 +672,8 @@ jobs:
                   container.addView(soundCheck)
                   container.addView(vibrateCheck)
                   container.addView(screenCheck)
+                  container.addView(bgCheck)
+                  container.addView(batteryBtn)
                   container.addView(cooldownLabel)
                   container.addView(cooldownInput)
                   container.addView(keywordsLabel)
@@ -501,6 +690,7 @@ jobs:
                           isSoundEnabled = soundCheck.isChecked
                           isVibrateEnabled = vibrateCheck.isChecked
                           keepScreenOn = screenCheck.isChecked
+                          backgroundModeEnabled = bgCheck.isChecked
                           cooldownSeconds = (cooldownInput.text.toString().toIntOrNull() ?: 90).coerceIn(10, 3600)
                           val newKeywords = keywordsInput.text.toString().trim()
                           keywordsRaw = if (newKeywords.isNotEmpty()) newKeywords else DEFAULT_KEYWORDS
@@ -508,6 +698,7 @@ jobs:
 
                           saveSettings()
                           applyKeepScreenOnFlag()
+                          syncBackgroundService()
                           injectRainDetectorScript()
                           Toast.makeText(this, "Zapisano ustawienia!", Toast.LENGTH_SHORT).show()
                       }
@@ -824,6 +1015,10 @@ jobs:
 
               override fun onDestroy() {
                   super.onDestroy()
+                  try {
+                      stopService(Intent(this, RainForegroundService::class.java))
+                  } catch (_: Exception) {
+                  }
                   networkExecutor.shutdownNow()
                   webView.destroy()
               }
@@ -838,4 +1033,3 @@ jobs:
         with:
           name: BanditRainNotifier-APK
           path: app/build/outputs/apk/debug/app-debug.apk
-    
